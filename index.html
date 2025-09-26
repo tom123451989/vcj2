@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MP4 Joiner & Adaptive Compressor</title>
+</head>
+<body>
+<h2>MP4 Joiner & Adaptive Compressor</h2>
+<input type="file" id="mp4file" accept="video/mp4"><br><br>
+
+<label>Number of times to join:</label>
+<input type="number" id="repeat" min="1" value="2"><br><br>
+
+<label>Compression factor (100x - 100000x):</label>
+<input type="number" id="compress" min="100" max="100000" value="1000"><br><br>
+
+<button id="joinBtn" disabled>Join MP4</button>
+<button id="compressJoinBtn" disabled>Adaptive Compress & Join MP4</button>
+<br><br>
+
+<p>Upload Progress:</p>
+<progress id="uploadProgress" value="0" max="100" style="width:100%;"></progress>
+<p id="uploadStatus"></p>
+
+<p>Processing Progress:</p>
+<progress id="processProgress" value="0" max="100" style="width:100%;"></progress>
+<p id="processStatus"></p>
+
+<a id="downloadLink" style="display:none;">Download Joined MP4</a>
+
+<script src="https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.0/dist/ffmpeg.min.js"></script>
+<script>
+const { createFFmpeg, fetchFile } = FFmpeg;
+const ffmpeg = createFFmpeg({ log: true });
+
+const joinBtn = document.getElementById('joinBtn');
+const compressBtn = document.getElementById('compressJoinBtn');
+const uploadProgress = document.getElementById('uploadProgress');
+const uploadStatus = document.getElementById('uploadStatus');
+const processProgress = document.getElementById('processProgress');
+const processStatus = document.getElementById('processStatus');
+const downloadLink = document.getElementById('downloadLink');
+
+// Load FFmpeg first
+async function loadFFmpeg() {
+    uploadStatus.textContent = "Loading FFmpeg...";
+    if (!ffmpeg.isLoaded()) {
+        await ffmpeg.load();
+    }
+    uploadStatus.textContent = "FFmpeg loaded.";
+    joinBtn.disabled = false;
+    compressBtn.disabled = false;
+}
+
+loadFFmpeg();
+
+// Read file with simulated upload progress
+async function readFileWithProgress(file, onProgress) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        const chunkSize = 1024 * 1024; // 1MB chunks
+        let offset = 0;
+        let chunks = [];
+
+        reader.onload = e => {
+            chunks.push(new Uint8Array(e.target.result));
+            offset += chunkSize;
+            onProgress(Math.min(100, Math.floor((offset / file.size) * 100)));
+            if (offset < file.size) readNextChunk();
+            else {
+                let result = new Uint8Array(file.size);
+                let pos = 0;
+                for (const chunk of chunks) { result.set(chunk, pos); pos += chunk.length; }
+                resolve(result);
+            }
+        };
+        reader.onerror = reject;
+
+        function readNextChunk() {
+            const slice = file.slice(offset, offset + chunkSize);
+            reader.readAsArrayBuffer(slice);
+        }
+
+        readNextChunk();
+    });
+}
+
+// Main processing function
+async function processMP4(adaptive = false) {
+    const fileInput = document.getElementById('mp4file');
+    const repeat = parseInt(document.getElementById('repeat').value);
+    const compression = parseInt(document.getElementById('compress').value);
+
+    if (!fileInput.files.length) { alert("Select an MP4 file."); return; }
+    if (repeat < 1) { alert("Repeat count must be at least 1."); return; }
+    if (adaptive && (compression < 100 || compression > 100000)) { alert("Compression factor 100-100000"); return; }
+
+    const file = fileInput.files[0];
+    uploadProgress.value = 0; processProgress.value = 0;
+    uploadStatus.textContent = "Uploading...";
+    processStatus.textContent = "";
+
+    const fileData = await readFileWithProgress(file, p => {
+        uploadProgress.value = p; uploadStatus.textContent = `Upload ${p}%`;
+    });
+
+    ffmpeg.setProgress(({ ratio }) => {
+        processProgress.value = Math.floor(ratio * 100);
+        processStatus.textContent = adaptive ? `Compress & joining ${processProgress.value}%` : `Joining ${processProgress.value}%`;
+    });
+
+    ffmpeg.FS('writeFile', 'input.mp4', fileData);
+
+    if (adaptive) {
+        const crf = Math.min(51, Math.max(18, Math.floor(18 + compression / 2000)));
+        const scale = Math.max(0.1, 1 - compression / 100000);
+        const audioBitrate = Math.max(32, Math.floor(128000 / (compression / 1000)));
+        processStatus.textContent = "Adaptive compressing...";
+        await ffmpeg.run(
+            '-i', 'input.mp4',
+            '-c:v', 'libx264',
+            '-preset', 'veryfast',
+            '-crf', crf.toString(),
+            '-vf', `scale=trunc(iw*${scale}/2)*2:trunc(ih*${scale}/2)*2`,
+            '-c:a', 'aac',
+            '-b:a', `${audioBitrate}k`,
+            'encoded.mp4'
+        );
+    } else {
+        ffmpeg.FS('rename', 'input.mp4', 'encoded.mp4');
+    }
+
+    // Create repeated file list
+    let concatList = '';
+    for (let i = 0; i < repeat; i++) { concatList += `file 'encoded.mp4'\n`; }
+    ffmpeg.FS('writeFile', 'file_list.txt', concatList);
+
+    // Join
+    processStatus.textContent = adaptive ? "Compress & joining..." : "Joining...";
+    await ffmpeg.run('-f', 'concat', '-safe', '0', '-i', 'file_list.txt', '-c', 'copy', 'output.mp4');
+
+    const data = ffmpeg.FS('readFile', 'output.mp4');
+    const blob = new Blob([data.buffer], { type: 'video/mp4' });
+    const url = URL.createObjectURL(blob);
+    downloadLink.href = url;
+    downloadLink.download = adaptive ? `adaptive_joined_${file.name}` : `joined_${file.name}`;
+    downloadLink.style.display = 'inline';
+    downloadLink.textContent = "Download MP4";
+
+    uploadStatus.textContent = "Upload complete";
+    processStatus.textContent = "Done!";
+    uploadProgress.value = 100; processProgress.value = 100;
+}
+
+joinBtn.addEventListener('click', () => processMP4(false));
+compressBtn.addEventListener('click', () => processMP4(true));
+</script>
+</body>
+</html>
